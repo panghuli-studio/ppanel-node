@@ -1,3 +1,23 @@
+<!-- studio-header:start -->
+<div align="center">
+
+<a href="https://github.com/panghuli-studio"><img src="https://avatars.githubusercontent.com/u/314172019?v=4" alt="ppanel-node" width="88" height="88"></a>
+
+# ppanel-node
+
+**Panghuli Studio 派生仓库 · perfect-panel/ppanel-node**
+
+<a href="#overview">项目介绍</a> · <a href="https://github.com/panghuli-studio/ppanel-node/issues">问题反馈</a> · <a href="#support">赞助</a>
+
+<a href="https://github.com/perfect-panel/ppanel-node"><img src="https://img.shields.io/badge/upstream-perfect--panel%2Fppanel--node-8b5cf6?style=flat-square" alt="Upstream"></a>
+
+</div>
+<!-- studio-header:end -->
+
+<a id="overview"></a>
+
+## 上游项目
+
 # PPanel-node
 
 A PPanel node server based on xray-core, modified from v2node.  
@@ -92,3 +112,18 @@ GOTOOLCHAIN=go1.27.1 go test ./api/panel -run '^$' -bench BenchmarkDecodeUserLis
   无效出站配置会明确报错，避免静默丢弃出站和路由；重载失败时保留旧服务。
 - Freedom 出站的新默认规则屏蔽私网等目的地址。需要访问这些地址时，需在对应出站的
   `settings.finalRules` 中显式配置允许规则；测试仅在本机回环环境中放行测试目标。
+
+<a id="support"></a>
+
+## 支持 Panghuli Studio 维护
+
+<!-- studio-support:start -->
+<div align="center">
+
+<a href="https://github.com/sponsors/panghuli-studio"><img src="https://img.shields.io/badge/GitHub-Sponsors-30363d?style=for-the-badge&amp;logo=githubsponsors&amp;logoColor=EA4AAA" alt="GitHub Sponsors" height="28"></a>
+<a href="https://paypal.me/phenix3443"><img src="https://img.shields.io/badge/PayPal-00457C?style=for-the-badge&amp;logo=paypal&amp;logoColor=white" alt="PayPal" height="28"></a>
+<a href="https://panghuli-studio.github.io/.github/sponsor/?open=wechat"><img src="https://img.shields.io/badge/WeChat-07C160?style=for-the-badge&amp;logo=wechat&amp;logoColor=white" alt="WeChat Pay" height="28"></a>
+<a href="https://panghuli-studio.github.io/.github/sponsor/?open=alipay"><img src="https://img.shields.io/badge/Alipay-1677FF?style=for-the-badge&amp;logo=alipay&amp;logoColor=white" alt="Alipay" height="28"></a>
+
+</div>
+<!-- studio-support:end -->
