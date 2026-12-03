@@ -6,15 +6,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/perfect-panel/ppanel-node/api/panel"
-	"github.com/perfect-panel/ppanel-node/common/logx"
-	"github.com/perfect-panel/ppanel-node/common/task"
-	"github.com/perfect-panel/ppanel-node/conf"
-	"github.com/perfect-panel/ppanel-node/core/app/dispatcher"
-	_ "github.com/perfect-panel/ppanel-node/core/distro/all"
-	"github.com/perfect-panel/ppanel-node/internal/buildinfo"
-	"github.com/perfect-panel/ppanel-node/internal/selfupdate"
-	"github.com/perfect-panel/ppanel-node/limiter"
 	"github.com/xtls/xray-core/app/proxyman"
 	"github.com/xtls/xray-core/app/stats"
 	"github.com/xtls/xray-core/common/serial"
@@ -24,6 +15,16 @@ import (
 	"github.com/xtls/xray-core/features/routing"
 	coreConf "github.com/xtls/xray-core/infra/conf"
 	"google.golang.org/protobuf/proto"
+
+	"github.com/perfect-panel/ppanel-node/api/panel"
+	"github.com/perfect-panel/ppanel-node/common/logx"
+	"github.com/perfect-panel/ppanel-node/common/task"
+	"github.com/perfect-panel/ppanel-node/conf"
+	"github.com/perfect-panel/ppanel-node/core/app/dispatcher"
+	_ "github.com/perfect-panel/ppanel-node/core/distro/all"
+	"github.com/perfect-panel/ppanel-node/internal/buildinfo"
+	"github.com/perfect-panel/ppanel-node/internal/selfupdate"
+	"github.com/perfect-panel/ppanel-node/limiter"
 )
 
 type AddUsersParams struct {
@@ -79,6 +80,7 @@ func (v *XrayCore) Start(serverconfig *panel.ServerConfigResponse) error {
 	v.ohm = v.Server.GetFeature(outbound.ManagerType()).(outbound.Manager)
 	v.dispatcher = v.Server.GetFeature(routing.DispatcherType()).(*dispatcher.DefaultDispatcher)
 	v.dispatcher.LimiterManager = v.LimiterManager
+	v.dispatcher.ListenerUserCounter = v.users.listenerUserCounter
 	v.startTasks(serverconfig)
 	return nil
 }
@@ -179,22 +181,29 @@ func (c *XrayCore) startTasks(serverconfig *panel.ServerConfigResponse) {
 	_ = c.serverConfigMonitorPeriodic.Start(false)
 }
 
+// PauseConfigPolling drains the in-flight probe before a hot reload takes a
+// copy of its revision history. The old data plane continues serving.
+func (c *XrayCore) PauseConfigPolling() (resume func()) {
+	monitor := c.serverConfigMonitorPeriodic
+	if monitor == nil {
+		return func() {}
+	}
+	monitor.Close()
+	return func() { _ = monitor.Start(false) }
+}
+
 func (c *XrayCore) ServerConfigMonitor(ctx context.Context) (err error) {
-	newServerConfig, err := panel.GetServerConfig(ctx, c.Client)
+	// Compare with the applied generation. A failed candidate must be retried
+	// on the next poll even if its server ETag has not changed.
+	newServerConfig, err := c.Client.ProbeConfig(ctx)
 	if err != nil {
 		logx.Component("xray").WithError(err).Error("获取服务端配置失败")
 		return nil
 	}
 	if newServerConfig != nil {
-		// 控制台下发的期望版本也在这份配置里。放在重载之前处理：升级会替换
-		// 二进制并重启进程，重启后新版本会自己重新拉一次配置。
-		// 失败只记日志——升不上去不该连带让配置重载也停摆。
-		if err := selfupdate.ApplyTargetVersion(
-			buildinfo.Version(), newServerConfig.Data.TargetVersion, "", nil,
-		); err != nil {
+		if err := selfupdate.ApplyTargetVersion(buildinfo.Version(), newServerConfig.Data.TargetVersion, "", nil); err != nil {
 			logx.Component("xray").WithError(err).Error("按控制台下发的期望版本升级失败")
 		}
-
 		logx.Component("xray").Info("检测到服务端配置变更，已投递重载信号")
 		// Non-blocking signal to avoid goroutine stuck when channel is full or nil
 		if c.ReloadCh != nil {

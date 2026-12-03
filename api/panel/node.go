@@ -10,35 +10,36 @@ import (
 )
 
 type NodeInfo struct {
+	TargetVersion          string
 	Id                     int
 	Type                   string
 	PushInterval           int
 	PullInterval           int
 	TrafficReportThreshold int
-	TargetVersion          string
 	ACMEEmail              string
 	ACMECADirURL           string
 	Protocol               *Protocol
 }
 
 type ServerPushStatusRequest struct {
-	Cpu       float64 `json:"cpu"`
-	Mem       float64 `json:"mem"`
-	Disk      float64 `json:"disk"`
-	UpdatedAt int64   `json:"updated_at"`
-	// Version 是本节点正在运行的版本；LatestVersion 是节点自己查到的上游最新版。
-	// 让节点自己查，面板就不必再去访问 GitHub。查不到时为空串，不影响上报。
-	Version       string `json:"version,omitempty"`
-	LatestVersion string `json:"latest_version,omitempty"`
+	Version              string            `json:"version,omitempty"`
+	LatestVersion        string            `json:"latest_version,omitempty"`
+	ListenerRevision     int64             `json:"listener_revision,omitempty"`
+	ListenerCertificates map[string]string `json:"listener_certificates,omitempty"`
+	Cpu                  float64           `json:"cpu"`
+	Mem                  float64           `json:"mem"`
+	Disk                 float64           `json:"disk"`
+	UpdatedAt            int64             `json:"updated_at"`
 }
 
 type NodeStatus struct {
-	CPU           float64
-	Mem           float64
-	Disk          float64
-	Uptime        uint64
-	Version       string
-	LatestVersion string
+	Version              string
+	LatestVersion        string
+	ListenerCertificates map[string]string
+	CPU                  float64
+	Mem                  float64
+	Disk                 float64
+	Uptime               uint64
 }
 
 func (c *NodeClient) ReportNodeStatus(nodeStatus *NodeStatus) (err error) {
@@ -49,38 +50,42 @@ func (c *NodeClient) ReportNodeStatusContext(ctx context.Context, nodeStatus *No
 	if c.UseProtobuf {
 		return c.reportNodeStatusProtobuf(ctx, nodeStatus)
 	}
-	p := "/v1/server/status"
+	p := c.endpoint("/v1/server/status")
 	status := ServerPushStatusRequest{
-		Cpu:           nodeStatus.CPU,
-		Version:       nodeStatus.Version,
-		LatestVersion: nodeStatus.LatestVersion,
-		Mem:           nodeStatus.Mem,
-		Disk:          nodeStatus.Disk,
-		UpdatedAt:     time.Now().UnixMilli(),
+		ListenerRevision:     c.ListenerRevision,
+		Version:              nodeStatus.Version,
+		LatestVersion:        nodeStatus.LatestVersion,
+		ListenerCertificates: nodeStatus.ListenerCertificates,
+		Cpu:                  nodeStatus.CPU,
+		Mem:                  nodeStatus.Mem,
+		Disk:                 nodeStatus.Disk,
+		UpdatedAt:            time.Now().UnixMilli(),
 	}
 	r, err := c.Client.R().SetContext(ctx).SetBody(status).ForceContentType("application/json").Post(p)
 	if err != nil {
-		return fmt.Errorf("访问 %s 失败: %v", path.Join(c.APIHost+p), err.Error())
+		return fmt.Errorf("访问 %s 失败: %v", path.Join(c.APIHost+p), safeTransportError(err))
 	}
 	return checkPanelResponse(r, path.Join(c.APIHost+p))
 }
 
 func (c *NodeClient) reportNodeStatusProtobuf(ctx context.Context, nodeStatus *NodeStatus) error {
-	const p = "/v1/server/status"
+	p := c.endpoint("/v1/server/status")
 	request := c.Client.R().SetContext(ctx)
 	if err := setProtobufRequestBody(request, &serverv1.PushServerStatusRequest{
-		Cpu:           nodeStatus.CPU,
-		Mem:           nodeStatus.Mem,
-		Disk:          nodeStatus.Disk,
-		UpdatedAt:     time.Now().UnixMilli(),
-		Version:       nodeStatus.Version,
-		LatestVersion: nodeStatus.LatestVersion,
+		ListenerRevision:     c.ListenerRevision,
+		Version:              nodeStatus.Version,
+		LatestVersion:        nodeStatus.LatestVersion,
+		ListenerCertificates: nodeStatus.ListenerCertificates,
+		Cpu:                  nodeStatus.CPU,
+		Mem:                  nodeStatus.Mem,
+		Disk:                 nodeStatus.Disk,
+		UpdatedAt:            time.Now().UnixMilli(),
 	}); err != nil {
 		return err
 	}
 	r, err := request.Post(p)
 	if err != nil {
-		return fmt.Errorf("访问 %s 失败: %v", path.Join(c.APIHost+p), err)
+		return fmt.Errorf("访问 %s 失败: %v", path.Join(c.APIHost+p), safeTransportError(err))
 	}
 	return checkPanelResponse(r, path.Join(c.APIHost+p))
 }

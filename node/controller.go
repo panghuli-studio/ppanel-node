@@ -5,13 +5,14 @@ import (
 	"fmt"
 	"strings"
 
+	xray "github.com/xtls/xray-core/core"
+
 	"github.com/perfect-panel/ppanel-node/api/panel"
 	"github.com/perfect-panel/ppanel-node/common/logx"
 	"github.com/perfect-panel/ppanel-node/common/task"
 	vCore "github.com/perfect-panel/ppanel-node/core"
 	inboundbuilder "github.com/perfect-panel/ppanel-node/core/inbound"
 	"github.com/perfect-panel/ppanel-node/limiter"
-	xray "github.com/xtls/xray-core/core"
 )
 
 type Controller struct {
@@ -23,6 +24,7 @@ type Controller struct {
 	aliveMap                map[int]int
 	info                    *panel.NodeInfo
 	userListMonitorPeriodic *task.Task
+	onlinePeriodic          *task.Task
 	renewCertPeriodic       *task.Task
 	traffic                 *trafficQueue
 	prepared                bool
@@ -64,7 +66,7 @@ func (c *Controller) Prepare() error {
 	if err != nil {
 		return fmt.Errorf("get user list error: %s", err)
 	}
-	c.aliveMap, err = c.apiClient.GetUserAlive()
+	c.aliveMap, err = c.apiClient.GetUserAlive(context.Background())
 	if err != nil {
 		return fmt.Errorf("failed to get user alive list: %s", err)
 	}
@@ -91,6 +93,10 @@ func (c *Controller) Start() error {
 	}
 	if c.limiter == nil {
 		c.limiter = c.server.LimiterManager.Add(c.tag, c.userList, c.aliveMap, c.info.Type)
+		c.limiter.SetDeviceAdmission(c.apiClient.ClaimDevice)
+	}
+	if c.apiClient.ListenerID != "" {
+		c.server.ResumeListenerAccounting(c.tag)
 	}
 	if err := c.server.AddNodeConfig(c.inboundConfig); err != nil {
 		return err
@@ -115,6 +121,10 @@ func (c *Controller) Stop() error {
 	if c == nil {
 		return nil
 	}
+	if c.onlinePeriodic != nil {
+		c.onlinePeriodic.Close()
+		c.onlinePeriodic = nil
+	}
 	if c.userListMonitorPeriodic != nil {
 		c.userListMonitorPeriodic.Close()
 		c.userListMonitorPeriodic = nil
@@ -130,6 +140,9 @@ func (c *Controller) Stop() error {
 		return err
 	}
 	c.started = false
+	if c.apiClient.ListenerID != "" {
+		c.server.StopListenerAccounting(c.tag)
+	}
 	c.collectTraffic(0)
 	return nil
 }
@@ -146,5 +159,8 @@ func (c *Controller) Close() error {
 }
 
 func (c *Controller) buildNodeTag(node *panel.NodeInfo) string {
+	if node.Protocol != nil && node.Protocol.ListenerID != "" {
+		return fmt.Sprintf("[%s]-%s:%d", c.apiClient.APIHost, node.Protocol.ListenerID, node.Id)
+	}
 	return fmt.Sprintf("[%s]-%s:%d", c.apiClient.APIHost, node.Type, node.Id)
 }

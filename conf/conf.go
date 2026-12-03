@@ -3,20 +3,19 @@ package conf
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"github.com/spf13/viper"
 )
 
 type Conf struct {
-	LogConfig     LogConfig       `mapstructure:"Log"`
-	ApiConfig     ServerApiConfig `mapstructure:"Api"`
-	PprofPort     int             `mapstructure:"PprofPort"`
-	UpgradeConfig UpgradeConfig   `mapstructure:"Upgrade"`
+	TrafficDirectory string          `mapstructure:"-"`
+	LogConfig        LogConfig       `mapstructure:"Log"`
+	ApiConfig        ServerApiConfig `mapstructure:"Api"`
+	PprofPort        int             `mapstructure:"PprofPort"`
+	UpgradeConfig    UpgradeConfig   `mapstructure:"Upgrade"`
 }
 
-// UpgradeConfig 控制 `ppanel-node upgrade` 从哪个仓库取 release。
-// 留空用内置默认值（我们自己的 fork）——上游仓库只会把节点装回缺
-// REALITY 缓冲修复的版本。
 type UpgradeConfig struct {
 	Repo string `mapstructure:"Repo"`
 }
@@ -37,12 +36,14 @@ type ServerApiConfig struct {
 }
 
 type NodeApiConfig struct {
-	APIHost     string `mapstructure:"ApiHost"`
-	NodeID      int    `mapstructure:"NodeID"`
-	SecretKey   string `mapstructure:"SecretKey"`
-	NodeType    string `mapstructure:"NodeType"`
-	Timeout     int    `mapstructure:"Timeout"`
-	UseProtobuf bool
+	ListenerID       string
+	ListenerRevision int64
+	APIHost          string `mapstructure:"ApiHost"`
+	NodeID           int    `mapstructure:"NodeID"`
+	SecretKey        string `mapstructure:"SecretKey"`
+	NodeType         string `mapstructure:"NodeType"`
+	Timeout          int    `mapstructure:"Timeout"`
+	UseProtobuf      bool
 }
 
 func New() *Conf {
@@ -66,6 +67,7 @@ func (p *Conf) LoadFromPath(filePath string) error {
 	if err := v.ReadInConfig(); err != nil {
 		return fmt.Errorf("read config file error: %s", err)
 	}
+	p.TrafficDirectory = filepath.Join(filepath.Dir(filePath), "traffic-outbox")
 	if err := v.Unmarshal(p); err != nil {
 		return fmt.Errorf("unmarshal config error: %s", err)
 	}

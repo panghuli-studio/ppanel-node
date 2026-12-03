@@ -2,19 +2,23 @@ package panel
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
 	"io"
 	"path"
 
-	serverv1 "github.com/perfect-panel/ppanel-node/api/server/v1"
+	"github.com/perfect-panel/ppanel-node/common/trafficoutbox"
+
 	"google.golang.org/protobuf/proto"
+
+	serverv1 "github.com/perfect-panel/ppanel-node/api/server/v1"
 )
 
 type OnlineUser struct {
-	UID int
-	IP  string
+	UID int    `json:"uid"`
+	IP  string `json:"ip"`
 }
 
 type UserInfo struct {
@@ -40,7 +44,7 @@ func (c *NodeClient) GetUserList(ctx context.Context) ([]UserInfo, error) {
 	if c.UseProtobuf {
 		return c.getUserListProtobuf(ctx)
 	}
-	const p = "/v1/server/user"
+	p := c.endpoint("/v1/server/user")
 	r, err := c.Client.R().
 		SetContext(ctx).
 		SetHeader("If-None-Match", c.userEtag).
@@ -57,7 +61,7 @@ func (c *NodeClient) GetUserList(ctx context.Context) ([]UserInfo, error) {
 	}
 
 	if err != nil {
-		return nil, fmt.Errorf("访问 %s 失败: %s", path.Join(c.APIHost+p), err)
+		return nil, fmt.Errorf("访问 %s 失败: %s", path.Join(c.APIHost+p), safeTransportError(err))
 	}
 	if r.StatusCode() >= 400 {
 		body := r.Body()
@@ -94,14 +98,14 @@ func decodeUserList(body io.Reader) ([]UserInfo, error) {
 }
 
 func (c *NodeClient) getUserListProtobuf(ctx context.Context) ([]UserInfo, error) {
-	const p = "/v1/server/user"
+	p := c.endpoint("/v1/server/user")
 	r, err := c.Client.R().
 		SetContext(ctx).
 		SetHeader("If-None-Match", c.userEtag).
 		SetHeader("Accept", protobufContentType).
 		Get(p)
 	if err != nil {
-		return nil, fmt.Errorf("访问 %s 失败: %s", path.Join(c.APIHost+p), err)
+		return nil, fmt.Errorf("访问 %s 失败: %s", path.Join(c.APIHost+p), safeTransportError(err))
 	}
 	if err := checkHTTPResponse(r, path.Join(c.APIHost+p)); err != nil {
 		return nil, err
@@ -136,29 +140,6 @@ func (c *NodeClient) getUserListProtobuf(ctx context.Context) ([]UserInfo, error
 	return users, nil
 }
 
-func (c *NodeClient) GetUserAlive() (map[int]int, error) {
-	c.AliveMap = &AliveMap{}
-	c.AliveMap.Alive = make(map[int]int)
-	/*const path = "/v1/server/alivelist"
-	r, err := c.client.R().
-		ForceContentType("application/json").
-		Get(path)
-	if err != nil || r.StatusCode() >= 399 {
-		c.AliveMap.Alive = make(map[int]int)
-	}
-	if r == nil || r.RawResponse == nil {
-		fmt.Printf("received nil response or raw response")
-		c.AliveMap.Alive = make(map[int]int)
-	}
-	defer r.RawResponse.Body.Close()
-	if err := json.Unmarshal(r.Body(), c.AliveMap); err != nil {
-		//fmt.Printf("unmarshal user alive list error: %s", err)
-		c.AliveMap.Alive = make(map[int]int)
-	}
-	*/
-	return c.AliveMap.Alive, nil
-}
-
 type ServerPushUserTrafficRequest struct {
 	Traffic []UserTraffic `json:"traffic"`
 }
@@ -170,58 +151,66 @@ type UserTraffic struct {
 }
 
 func (c *NodeClient) ReportUserTraffic(ctx context.Context, userTraffic *[]UserTraffic) error {
+	return c.ReportTrafficBatch(ctx, rand.Text(), *userTraffic)
+}
+
+// ReportTrafficBatch sends an immutable delta snapshot. The caller retains
+// both id and traffic until the panel acknowledges it.
+func (c *NodeClient) ReportTrafficBatch(ctx context.Context, id string, traffic []UserTraffic) error {
+	if c.ListenerID != "" && c.Outbox != nil {
+		return c.Outbox.Save(trafficoutbox.Batch[UserTraffic]{Revision: c.ListenerRevision, ID: id, Listener: c.ListenerID, Protocol: c.NodeType, Traffic: traffic})
+	}
+	return c.sendTraffic(ctx, id, traffic)
+}
+func (c *NodeClient) sendTraffic(ctx context.Context, id string, traffic []UserTraffic) error {
 	if c.UseProtobuf {
-		return c.reportUserTrafficProtobuf(ctx, userTraffic)
+		return c.reportUserTrafficProtobuf(ctx, id, traffic)
 	}
-	traffic := make([]UserTraffic, 0)
-	for _, t := range *userTraffic {
-		traffic = append(traffic, UserTraffic{
-			UID:      t.UID,
-			Upload:   t.Upload,
-			Download: t.Download,
-		})
+	p := c.endpoint("/v1/server/push")
+	if traffic == nil {
+		traffic = []UserTraffic{}
 	}
-	p := "/v1/server/push"
 	req := ServerPushUserTrafficRequest{
 		Traffic: traffic,
 	}
 	r, err := c.Client.R().
 		SetContext(ctx).
+		SetHeader("Idempotency-Key", id).
 		SetBody(req).
 		ForceContentType("application/json").
 		Post(p)
 	if err != nil {
-		return fmt.Errorf("访问 %s 失败: %s", path.Join(c.APIHost+p), err)
+		return fmt.Errorf("访问 %s 失败: %s", path.Join(c.APIHost+p), safeTransportError(err))
 	}
-	return checkPanelResponse(r, path.Join(c.APIHost+p))
+	return c.checkTrafficResponse(r, p, id)
 }
 
-func (c *NodeClient) reportUserTrafficProtobuf(ctx context.Context, userTraffic *[]UserTraffic) error {
-	const p = "/v1/server/push"
-	traffic := make([]*serverv1.UserTraffic, 0, len(*userTraffic))
-	for _, item := range *userTraffic {
+func (c *NodeClient) reportUserTrafficProtobuf(ctx context.Context, id string, userTraffic []UserTraffic) error {
+	p := c.endpoint("/v1/server/push")
+	traffic := make([]*serverv1.UserTraffic, 0, len(userTraffic))
+	for _, item := range userTraffic {
 		traffic = append(traffic, &serverv1.UserTraffic{
 			UserId:   int64(item.UID),
 			Upload:   item.Upload,
 			Download: item.Download,
 		})
 	}
-	request := c.Client.R().SetContext(ctx)
+	request := c.Client.R().SetContext(ctx).SetHeader("Idempotency-Key", id)
 	if err := setProtobufRequestBody(request, &serverv1.PushUserTrafficRequest{Traffic: traffic}); err != nil {
 		return err
 	}
 	r, err := request.Post(p)
 	if err != nil {
-		return fmt.Errorf("访问 %s 失败: %s", path.Join(c.APIHost+p), err)
+		return fmt.Errorf("访问 %s 失败: %s", path.Join(c.APIHost+p), safeTransportError(err))
 	}
-	return checkPanelResponse(r, path.Join(c.APIHost+p))
+	return c.checkTrafficResponse(r, p, id)
 }
 
 func (c *NodeClient) ReportNodeOnlineUsers(ctx context.Context, data *[]OnlineUser) error {
 	if c.UseProtobuf {
 		return c.reportNodeOnlineUsersProtobuf(ctx, data)
 	}
-	const p = "/v1/server/online"
+	p := c.endpoint("/v1/server/online")
 	users := UserOnlineBody{
 		Users: *data,
 	}
@@ -231,13 +220,13 @@ func (c *NodeClient) ReportNodeOnlineUsers(ctx context.Context, data *[]OnlineUs
 		ForceContentType("application/json").
 		Post(p)
 	if err != nil {
-		return fmt.Errorf("访问 %s 失败: %s", path.Join(c.APIHost+p), err)
+		return fmt.Errorf("访问 %s 失败: %s", path.Join(c.APIHost+p), safeTransportError(err))
 	}
 	return checkPanelResponse(r, path.Join(c.APIHost+p))
 }
 
 func (c *NodeClient) reportNodeOnlineUsersProtobuf(ctx context.Context, data *[]OnlineUser) error {
-	const p = "/v1/server/online"
+	p := c.endpoint("/v1/server/online")
 	users := make([]*serverv1.OnlineUser, 0, len(*data))
 	for _, item := range *data {
 		users = append(users, &serverv1.OnlineUser{UserId: int64(item.UID), Ip: item.IP})
@@ -248,7 +237,7 @@ func (c *NodeClient) reportNodeOnlineUsersProtobuf(ctx context.Context, data *[]
 	}
 	r, err := request.Post(p)
 	if err != nil {
-		return fmt.Errorf("访问 %s 失败: %s", path.Join(c.APIHost+p), err)
+		return fmt.Errorf("访问 %s 失败: %s", path.Join(c.APIHost+p), safeTransportError(err))
 	}
 	return checkPanelResponse(r, path.Join(c.APIHost+p))
 }

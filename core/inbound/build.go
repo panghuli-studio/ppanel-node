@@ -6,11 +6,11 @@ import (
 	"fmt"
 	"log"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/perfect-panel/ppanel-node/api/panel"
+	"github.com/perfect-panel/ppanel-node/core/protocol/nowhere"
 	tuiccompat "github.com/perfect-panel/ppanel-node/core/transport/tuic"
 	"github.com/xtls/xray-core/app/proxyman"
 	"github.com/xtls/xray-core/common/net"
@@ -21,6 +21,9 @@ import (
 
 // Build builds Inbound config for different protocol.
 func Build(nodeInfo *panel.NodeInfo, tag string) (*core.InboundHandlerConfig, error) {
+	if nodeInfo.Type == "nowhere" {
+		return nowhere.Build(nodeInfo, tag)
+	}
 	in := &coreConf.InboundDetourConfig{}
 	var err error
 	switch nodeInfo.Type {
@@ -101,7 +104,7 @@ func Build(nodeInfo *panel.NodeInfo, tag string) (*core.InboundHandlerConfig, er
 			ServerNames: []string{v.SNI},
 			PrivateKey:  v.RealityPrivateKey,
 			ShortIds:    []string{v.RealityShortID},
-			// Explicit zero preserves older clients; empty uses Xray's version floor.
+			// Pin zero so core defaults cannot reintroduce a minimum client version.
 			MinClientVer: "0.0.0",
 			//Mldsa65Seed: v.RealityMldsa65Seed,
 		}
@@ -156,8 +159,8 @@ func applyTLSSettings(nodeInfo *panel.NodeInfo, in *coreConf.InboundDetourConfig
 		CurvePreferences: &curvePreferences,
 		Certs: []*coreConf.TLSCertConfig{
 			{
-				CertFile: filepath.Join("/etc/PPanel-node/", nodeInfo.Type+strconv.Itoa(nodeInfo.Id)+".cer"),
-				KeyFile:  filepath.Join("/etc/PPanel-node/", nodeInfo.Type+strconv.Itoa(nodeInfo.Id)+".key"),
+				CertFile: filepath.Join("/etc/PPanel-node/", nodeInfo.CertificateBase()+".cer"),
+				KeyFile:  filepath.Join("/etc/PPanel-node/", nodeInfo.CertificateBase()+".key"),
 			},
 		},
 	}

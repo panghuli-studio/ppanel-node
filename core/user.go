@@ -7,10 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/perfect-panel/ppanel-node/api/panel"
-	"github.com/perfect-panel/ppanel-node/common/counter"
-	"github.com/perfect-panel/ppanel-node/common/format"
-	"github.com/perfect-panel/ppanel-node/core/app/dispatcher"
 	"github.com/xtls/xray-core/common/protocol"
 	"github.com/xtls/xray-core/common/serial"
 	"github.com/xtls/xray-core/infra/conf"
@@ -22,6 +18,12 @@ import (
 	"github.com/xtls/xray-core/proxy/trojan"
 	"github.com/xtls/xray-core/proxy/tuic"
 	"github.com/xtls/xray-core/proxy/vless"
+
+	"github.com/perfect-panel/ppanel-node/api/panel"
+	"github.com/perfect-panel/ppanel-node/common/counter"
+	"github.com/perfect-panel/ppanel-node/common/format"
+	"github.com/perfect-panel/ppanel-node/core/app/dispatcher"
+	"github.com/perfect-panel/ppanel-node/core/protocol/nowhere"
 )
 
 func (v *XrayCore) GetUserManager(tag string) (proxy.UserManager, error) {
@@ -43,25 +45,52 @@ func (v *XrayCore) GetUserManager(tag string) (proxy.UserManager, error) {
 }
 
 func (vc *XrayCore) DelUsers(users []panel.UserInfo, tag string, _ *panel.NodeInfo) error {
+	_, err := vc.DelUsersAndCollect(users, tag)
+	return err
+}
+
+// DelUsersAndCollect returns the last deltas of the revoked users, including
+// users already removed before a later removal in the same call fails.
+func (vc *XrayCore) DelUsersAndCollect(users []panel.UserInfo, tag string) (tail []panel.UserTraffic, err error) {
 	userManager, err := vc.GetUserManager(tag)
 	if err != nil {
-		return fmt.Errorf("get user manager error: %s", err)
+		return nil, fmt.Errorf("get user manager error: %s", err)
 	}
 	var user string
 	vc.users.mapLock.Lock()
 	defer vc.users.mapLock.Unlock()
-	for i := range users {
-		user = format.UserTag(tag, users[i].Uuid)
+	batch, batched := userManager.(interface {
+		RemoveUsers(context.Context, []string) error
+	})
+	if batched {
+		emails := make([]string, len(users))
+		for i := range users {
+			emails[i] = format.UserTag(tag, users[i].Uuid)
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		err = userManager.RemoveUser(ctx, user)
+		err = batch.RemoveUsers(ctx, emails)
 		cancel()
 		if err != nil {
-			return err
+			return tail, err
+		}
+	}
+	for i := range users {
+		user = format.UserTag(tag, users[i].Uuid)
+		if !batched {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			err = userManager.RemoveUser(ctx, user)
+			cancel()
+			if err != nil {
+				return tail, err
+			}
 		}
 		delete(vc.users.uidMap, user)
 		if v, ok := vc.dispatcher.Counter.Load(tag); ok {
 			tc := v.(*counter.TrafficCounter)
-			tc.Delete(user)
+			up, down := tc.RetireUser(user)
+			if up > 0 || down > 0 {
+				tail = append(tail, panel.UserTraffic{UID: users[i].Id, Upload: up, Download: down})
+			}
 		}
 		if v, ok := vc.dispatcher.LinkManagers.Load(user); ok {
 			lm := v.(*dispatcher.LinkManager)
@@ -69,7 +98,30 @@ func (vc *XrayCore) DelUsers(users []panel.UserInfo, tag string, _ *panel.NodeIn
 			vc.dispatcher.LinkManagers.Delete(user)
 		}
 	}
-	return nil
+	return tail, nil
+}
+
+// Allocate a counter on the first flow only. Look up the UID and register the
+// storage while removal is excluded, so a late dispatch cannot recreate it.
+func (m *UserMap) listenerUserCounter(c *counter.TrafficCounter, email string) *counter.TrafficStorage {
+	m.mapLock.RLock()
+	defer m.mapLock.RUnlock()
+	if m.uidMap[email] <= 0 {
+		return counter.UnregisteredStorage()
+	}
+	return c.GetCounter(email)
+}
+
+// ResumeListenerAccounting precedes AddNodeConfig. Rollback reopens the same
+// counter after the outgoing generation's last snapshot has been handed off.
+func (vc *XrayCore) ResumeListenerAccounting(tag string) {
+	t, _ := vc.dispatcher.Counter.LoadOrStore(tag, counter.NewListenerCounter())
+	t.(*counter.TrafficCounter).Resume()
+}
+func (vc *XrayCore) StopListenerAccounting(tag string) {
+	if t, ok := vc.dispatcher.Counter.Load(tag); ok {
+		t.(*counter.TrafficCounter).Stop()
+	}
 }
 
 func (vc *XrayCore) GetUserTrafficSlice(tag string, mintraffic int) ([]panel.UserTraffic, error) {
@@ -109,9 +161,6 @@ func (vc *XrayCore) GetUserTrafficSlice(tag string, mintraffic int) ([]panel.Use
 func (v *XrayCore) AddUsers(p *AddUsersParams) (added int, err error) {
 	v.users.mapLock.Lock()
 	defer v.users.mapLock.Unlock()
-	for i := range p.Users {
-		v.users.uidMap[format.UserTag(p.Tag, p.Users[i].Uuid)] = p.Users[i].Id
-	}
 	var users []*protocol.User
 	switch p.NodeInfo.Type {
 	case "vmess":
@@ -131,6 +180,13 @@ func (v *XrayCore) AddUsers(p *AddUsersParams) (added int, err error) {
 		users = buildTuicUsers(p.Tag, p.Users)
 	case "anytls":
 		users = buildAnyTLSUsers(p.Tag, p.Users)
+	case "nowhere":
+		for _, user := range p.Users {
+			if user.Id <= 0 {
+				return 0, fmt.Errorf("nowhere: invalid subscription ID %d", user.Id)
+			}
+			users = append(users, &protocol.User{Level: 0, Email: format.UserTag(p.Tag, user.Uuid), Account: serial.ToTypedMessage(&nowhere.Account{Key: user.Uuid})})
+		}
 	default:
 		return 0, fmt.Errorf("unsupported node type: %s", p.NodeInfo.Type)
 	}
@@ -138,17 +194,36 @@ func (v *XrayCore) AddUsers(p *AddUsersParams) (added int, err error) {
 	if err != nil {
 		return 0, fmt.Errorf("get user manager error: %s", err)
 	}
+	parsed := make([]*protocol.MemoryUser, 0, len(users))
 	for _, u := range users {
 		mUser, err := u.ToMemoryUser()
 		if err != nil {
 			return 0, err
 		}
+		parsed = append(parsed, mUser)
+	}
+	if batch, ok := man.(interface {
+		AddUsers(context.Context, []*protocol.MemoryUser) error
+	}); ok {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		err = batch.AddUsers(ctx, parsed)
+		cancel()
+		if err != nil {
+			return 0, err
+		}
+		for i, user := range parsed {
+			v.users.uidMap[user.Email] = p.Users[i].Id
+		}
+		return len(parsed), nil
+	}
+	for i, mUser := range parsed {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		err = man.AddUser(ctx, mUser)
 		cancel()
 		if err != nil {
 			return 0, err
 		}
+		v.users.uidMap[mUser.Email] = p.Users[i].Id
 	}
 	return len(users), nil
 }
