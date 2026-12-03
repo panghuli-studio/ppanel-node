@@ -12,7 +12,6 @@ import (
 	"github.com/perfect-panel/ppanel-node/common/rate"
 	"github.com/perfect-panel/ppanel-node/limiter"
 
-	"github.com/xtls/xray-core/app/dispatcher"
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	"github.com/xtls/xray-core/common/errors"
@@ -32,6 +31,10 @@ import (
 )
 
 var errSniffingTimeout = errors.New("timeout on sniffing")
+
+// ErrAdmissionRejected lets protocol adapters report quota/admission failure
+// before acknowledging a flow setup to their clients.
+var ErrAdmissionRejected = errors.New("device admission rejected")
 
 type cachedReader struct {
 	sync.Mutex
@@ -101,14 +104,15 @@ func (r *cachedReader) Interrupt() {
 
 // DefaultDispatcher is a default implementation of Dispatcher.
 type DefaultDispatcher struct {
-	ohm            outbound.Manager
-	router         routing.Router
-	policy         policy.Manager
-	stats          stats.Manager
-	fdns           dns.FakeDNSEngine
-	Counter        sync.Map
-	LinkManagers   sync.Map // map[string]*LinkManager
-	LimiterManager *limiter.Manager
+	ohm                 outbound.Manager
+	router              routing.Router
+	policy              policy.Manager
+	stats               stats.Manager
+	fdns                dns.FakeDNSEngine
+	Counter             sync.Map
+	LinkManagers        sync.Map // map[string]*LinkManager
+	LimiterManager      *limiter.Manager
+	ListenerUserCounter func(*counter.TrafficCounter, string) *counter.TrafficStorage
 }
 
 func init() {
@@ -148,6 +152,13 @@ func (*DefaultDispatcher) Start() error {
 // Close implements common.Closable.
 func (*DefaultDispatcher) Close() error { return nil }
 
+func (d *DefaultDispatcher) flowCounter(t *counter.TrafficCounter, email string) *counter.TrafficStorage {
+	if !t.ListenerScoped() {
+		return t.GetCounter(email)
+	}
+	return d.ListenerUserCounter(t, email)
+}
+
 func (d *DefaultDispatcher) getLink(ctx context.Context, network net.Network) (*transport.Link, *transport.Link, *limiter.Limiter, error) {
 	opt := pipe.OptionsFromContext(ctx)
 	uplinkReader, uplinkWriter := pipe.New(opt...)
@@ -182,22 +193,22 @@ func (d *DefaultDispatcher) getLink(ctx context.Context, network net.Network) (*
 			return nil, nil, nil, errors.New("get limiter ", sessionInbound.Tag, " error: ", err)
 		}
 		// Speed Limit and Device Limit
-		w, reject := limit.CheckLimit(user.Email,
-			sessionInbound.Source.Address.IP().String(),
-			sessionInbound.Source.Network == net.Network_TCP)
+		w, release, reject := limit.Acquire(ctx, user.Email,
+			sessionInbound.Source.Address.IP().String())
 		if reject {
 			errors.LogInfo(ctx, "Limited ", user.Email, " by conn or ip")
 			common.Close(outboundLink.Writer)
 			common.Close(inboundLink.Writer)
 			common.Interrupt(outboundLink.Reader)
 			common.Interrupt(inboundLink.Reader)
-			return nil, nil, nil, errors.New("Limited ", user.Email, " by conn or ip")
+			return nil, nil, nil, errors.New("Limited ", user.Email, " by conn or ip").Base(ErrAdmissionRejected)
 		}
 		lmloaded, _ := d.LinkManagers.LoadOrStore(user.Email, &LinkManager{links: make(map[*ManagedWriter]buf.Reader)})
 		lm := lmloaded.(*LinkManager)
 		managedWriter := &ManagedWriter{
 			writer:  uplinkWriter,
 			manager: lm,
+			release: release,
 		}
 		lm.AddLink(managedWriter, outboundLink.Reader)
 		inboundLink.Writer = managedWriter
@@ -208,17 +219,12 @@ func (d *DefaultDispatcher) getLink(ctx context.Context, network net.Network) (*
 		}
 		stored, _ := d.Counter.LoadOrStore(sessionInbound.Tag, counter.NewTrafficCounter())
 		t := stored.(*counter.TrafficCounter)
-		ts := t.GetCounter(user.Email)
-		upcounter := &counter.XrayTrafficCounter{V: &ts.UpCounter}
-		downcounter := &counter.XrayTrafficCounter{V: &ts.DownCounter}
-		inboundLink.Writer = &dispatcher.SizeStatWriter{
-			Counter: upcounter,
-			Writer:  inboundLink.Writer,
+		if t.ListenerScoped() {
+			sessionInbound.CanSpliceCopy = 3
 		}
-		outboundLink.Writer = &dispatcher.SizeStatWriter{
-			Counter: downcounter,
-			Writer:  outboundLink.Writer,
-		}
+		ts := d.flowCounter(t, user.Email)
+		inboundLink.Writer = newCountedWriter(inboundLink.Writer, t, ts, &ts.UpCounter)
+		outboundLink.Writer = newCountedWriter(outboundLink.Writer, t, ts, &ts.DownCounter)
 	}
 
 	return inboundLink, outboundLink, limit, nil
@@ -353,39 +359,39 @@ func (d *DefaultDispatcher) DispatchLink(ctx context.Context, destination net.De
 			return errors.New("get limiter ", sessionInbound.Tag, " error: ", err)
 		}
 		// Speed Limit and Device Limit
-		w, reject := limit.CheckLimit(user.Email,
-			sessionInbound.Source.Address.IP().String(),
-			sessionInbound.Source.Network == net.Network_TCP)
+		w, release, reject := limit.Acquire(ctx, user.Email,
+			sessionInbound.Source.Address.IP().String())
 		if reject {
 			errors.LogInfo(ctx, "Limited ", user.Email, " by conn or ip")
 			common.Close(outbound.Writer)
 			common.Interrupt(outbound.Reader)
-			return errors.New("Limited ", user.Email, " by conn or ip")
+			return errors.New("Limited ", user.Email, " by conn or ip").Base(ErrAdmissionRejected)
 		}
 		lmloaded, _ := d.LinkManagers.LoadOrStore(user.Email, &LinkManager{links: make(map[*ManagedWriter]buf.Reader)})
 		lm := lmloaded.(*LinkManager)
 		managedWriter := &ManagedWriter{
 			writer:  outbound.Writer,
 			manager: lm,
+			release: release,
 		}
 		outbound.Writer = managedWriter
 		if w != nil {
 			sessionInbound.CanSpliceCopy = 3
-			outbound.Writer = rate.NewRateLimitWriter(outbound.Writer, w)
+			outbound.Reader = rate.NewRateLimitReader(ctx, outbound.Reader, w)
+			outbound.Writer = rate.NewRateLimitWriterContext(ctx, outbound.Writer, w)
 		}
 		stored, _ := d.Counter.LoadOrStore(sessionInbound.Tag, counter.NewTrafficCounter())
 		t := stored.(*counter.TrafficCounter)
 
-		ts := t.GetCounter(user.Email)
-		downcounter := &counter.XrayTrafficCounter{V: &ts.DownCounter}
+		if t.ListenerScoped() {
+			sessionInbound.CanSpliceCopy = 3
+		}
+		ts := d.flowCounter(t, user.Email)
 		outbound.Reader = &CounterReader{
 			Reader:  &buf.TimeoutWrapperReader{Reader: outbound.Reader},
-			Counter: &ts.UpCounter,
+			Counter: &ts.UpCounter, Scope: t, Storage: ts,
 		}
-		outbound.Writer = &dispatcher.SizeStatWriter{
-			Counter: downcounter,
-			Writer:  outbound.Writer,
-		}
+		outbound.Writer = newCountedWriter(outbound.Writer, t, ts, &ts.DownCounter)
 	}
 
 	sniffingRequest := content.SniffingRequest
