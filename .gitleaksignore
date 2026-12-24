@@ -1,0 +1,12 @@
+# 2026-12-24: Fixed unit-test vectors and certificate key-type enum expressions; no live service credentials.
+13b0805167560cbd0c8716410956f4a048e93314:node/lego.go:generic-api-key:47
+8bd89c328519eacada5c4bfae60725b671a5df36:core/nowhere_test.go:generic-api-key:34
+8bd89c328519eacada5c4bfae60725b671a5df36:pkg/nowhere/auth_test.go:generic-api-key:14
+8bd89c328519eacada5c4bfae60725b671a5df36:pkg/nowhere/auth_test.go:generic-api-key:31
+8bd89c328519eacada5c4bfae60725b671a5df36:pkg/nowhere/morph_test.go:generic-api-key:25
+8bd89c328519eacada5c4bfae60725b671a5df36:pkg/nowhere/morph_test.go:generic-api-key:26
+8bd89c328519eacada5c4bfae60725b671a5df36:pkg/nowhere/morph_test.go:generic-api-key:27
+8bd89c328519eacada5c4bfae60725b671a5df36:pkg/nowhere/morph_test.go:generic-api-key:28
+c598c8ee3e894b549758d366ffba7012c23e5b54:node/lego.go:generic-api-key:51
+edb793c93aa9e4ae1c3cbc66fca397fd4773970e:core/inbound/vless_test.go:generic-api-key:19
+edb793c93aa9e4ae1c3cbc66fca397fd4773970e:core/inbound/vless_test.go:generic-api-key:40
